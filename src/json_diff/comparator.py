@@ -3,8 +3,8 @@
 import json
 import math
 import re
-from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Iterable, List, Optional, TextIO, Tuple
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_UP, Context, Decimal, InvalidOperation
+from typing import Any, Dict, List, Mapping, Optional, TextIO, Tuple, Union
 
 from .serialization import dumps_json
 
@@ -126,31 +126,170 @@ def _non_finite(value):
             stack.extend(current.values() if isinstance(current, dict) else current)
 
 
-def _patterns(paths: Iterable[str]) -> List[Tuple[str, ...]]:
-    result = []
-    for path in paths:
-        if path == "":
-            result.append(())
-            continue
-        if not path.startswith("/") or re.search(r"~(?![01])", path):
-            raise ValueError(
-                "Ignore paths must be JSON Pointers (for example /meta/request_id); "
-                "escape '~' as '~0' and '/' as '~1'."
-            )
-        result.append(
-            tuple(part.replace("~1", "/").replace("~0", "~") for part in path[1:].split("/"))
+def _pattern(path: str, name: str) -> Tuple[str, ...]:
+    if path == "":
+        return ()
+    if not isinstance(path, str) or not path.startswith("/") or re.search(r"~(?![01])", path):
+        raise ValueError(
+            "{} paths must be JSON Pointers (for example /meta/request_id); "
+            "escape '~' as '~0' and '/' as '~1'.".format(name)
         )
-    return result
+    return tuple(part.replace("~1", "/").replace("~0", "~") for part in path[1:].split("/"))
+
+
+def _matches(pattern, parts):
+    return len(parts) == len(pattern) and all(
+        expected == "*" or actual == expected for actual, expected in zip(parts, pattern)
+    )
+
+
+def _rule_items(name, rules):
+    if rules is None:
+        return ()
+    if not isinstance(rules, Mapping):
+        raise ValueError(f"{name} must be a mapping keyed by JSON Pointer patterns.")
+    return rules.items()
 
 
 def _pointer(parts: Tuple[str, ...]) -> str:
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
 
 
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+
+
 def _child_path(path: str, key: str) -> str:
-    if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+    if _IDENTIFIER.fullmatch(key):
         return "{}.{}".format(path, key) if path else key
     return "{}[{}]".format(path, json.dumps(key, ensure_ascii=True))
+
+
+def _index_array(array, key, side, parts):
+    location = "{} document {}".format(side, _pointer(parts) or "(root)")
+    if not isinstance(array, list):
+        raise ValueError(f"{location}: expected an array, got {type(array).__name__}")
+    indexes = {}
+    for index, item in enumerate(array):
+        if not isinstance(item, dict):
+            raise ValueError(f"{location} index {index}: expected an object, got {item!r}")
+        if key not in item:
+            raise ValueError(f"{location} index {index}: missing key {key!r}")
+        value = item[key]
+        if type(value) not in (str, int):
+            raise ValueError(
+                f"{location} index {index}: key {key!r} must be a string or integer, got {value!r}"
+            )
+        if value in indexes:
+            raise ValueError(
+                f"{location} index {index}: duplicate {key!r} value {value!r} "
+                f"(first at index {indexes[value]})"
+            )
+        indexes[value] = index
+    return indexes
+
+
+def _keyed_arrays(document, side, rules):
+    """Validate each side independently, including one-sided or ignored subtrees."""
+    arrays = {}
+
+    def collect(node, parts, pattern, key):
+        if len(parts) == len(pattern):
+            if parts in arrays and arrays[parts][0] != key:
+                raise ValueError(
+                    f"{side} document {_pointer(parts)}: conflicting match keys "
+                    f"{arrays[parts][0]!r} and {key!r}"
+                )
+            arrays[parts] = key, _index_array(node, key, side, parts)
+            return
+        if isinstance(node, dict):
+            children = node.items()
+        elif isinstance(node, list):
+            children = ((str(i), item) for i, item in enumerate(node))
+        else:
+            return
+        segment = pattern[len(parts)]
+        for name, child in children:
+            if segment == "*" or name == segment:
+                collect(child, parts + (name,), pattern, key)
+
+    for pattern, key in rules:
+        collect(document, (), pattern, key)
+    return arrays
+
+
+def _validate_element_patterns(array_paths, option, patterns):
+    """Require a wildcard immediately below each matched array a pattern enters."""
+    for pattern in patterns:
+        for parts in array_paths:
+            index = len(parts)
+            if len(pattern) <= index or pattern[index] == "*":
+                continue
+            if _matches(pattern[:index], parts):
+                raise ValueError(
+                    f"{option} pattern {_pointer(pattern)!r} uses literal index {pattern[index]!r} "
+                    f"in matched array {_pointer(parts) or '(root)'}. Positions have no stable "
+                    "meaning when matching by key, so use '*' for the element index."
+                )
+
+
+def _array_pairs(old, new, old_parts, new_parts, left, right):
+    """Yield old index, new index and display suffix in stable document order."""
+    if left is None and right is None:
+        for i in range(max(len(old), len(new))):
+            yield i if i < len(old) else None, i if i < len(new) else None, f"[{i}]"
+        return
+
+    # A literal index below a reordered parent may select only one side.
+    key = (left or right)[0]
+    if left and right and left[0] != right[0]:
+        raise ValueError(
+            f"Conflicting match keys at {_pointer(old_parts)} and {_pointer(new_parts)}"
+        )
+    old_indexes = left[1] if left else _index_array(old, key, "old", old_parts)
+    new_indexes = right[1] if right else _index_array(new, key, "new", new_parts)
+    label = key if _IDENTIFIER.fullmatch(key) else json.dumps(key)
+    for value, index in old_indexes.items():
+        yield index, new_indexes.get(value), f"[{label}={json.dumps(value)}]"
+    for value, index in new_indexes.items():
+        if value not in old_indexes:
+            yield None, index, f"[{label}={json.dumps(value)}]"
+
+
+_TOLERANCE_TOKEN = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def parse_tolerance(value) -> Decimal:
+    """Parse an absolute bound without converting the input through float."""
+    message = f"Expected a finite non-negative decimal tolerance, got {value!r}."
+    if isinstance(value, str) and not _TOLERANCE_TOKEN.fullmatch(value):
+        raise ValueError(message)
+    if isinstance(value, float):
+        value = str(value)
+    if type(value) not in (str, int, Decimal):
+        raise ValueError(message)
+    try:
+        bound = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError(message) from error
+    if not bound.is_finite() or bound < 0:
+        raise ValueError(message)
+    return bound
+
+
+def _within_tolerance(old, new, bound):
+    _non_finite(old)
+    _non_finite(new)
+    a = Decimal(str(old)) if isinstance(old, float) else Decimal(old)
+    b = Decimal(str(new)) if isinstance(new, float) else Decimal(new)
+    if not bound:
+        return a == b
+    # Round the magnitude UP to the bound's precision. Since the bound itself
+    # is representable, this preserves <= even just above it, without padding
+    # widely separated exponents or relying on the caller's decimal context.
+    limit = bound.as_tuple()
+    precision = max(len(limit.digits), MIN_EMIN - limit.exponent + 1)
+    context = Context(prec=precision, rounding=ROUND_UP, Emin=MIN_EMIN, Emax=MAX_EMAX, traps=[])
+    return context.subtract(a, b).copy_abs() <= bound
 
 
 def compare_json(
@@ -161,33 +300,52 @@ def compare_json(
     *,
     ignore_paths: Optional[List[str]] = None,
     ignore_added: bool = False,
+    match_by: Optional[Mapping[str, str]] = None,
+    tolerances: Optional[Mapping[str, Union[str, int, float, Decimal]]] = None,
 ) -> List[Dict]:
     """Compare JSON-compatible values (including Decimal) without modifying them.
 
-    Object keys are sorted; arrays are compared by index, including tails.
+    Object keys are sorted. By default arrays are compared by index, including tails.
+    ``match_by`` maps pointer patterns to object keys identifying array elements.
+    A selected array must have unique string or integer IDs, even when ignored.
+    Matched and removed items use old indexes, even for added object keys.
+    Only whole new array elements use the new document's indexes.
+    These pointers are report coordinates. In ``ignore_paths`` and ``tolerances``,
+    each keyed array's element segment must be ``*`` or comparison raises ValueError.
+    ``tolerances`` maps pointer patterns to finite non-negative absolute bounds.
+    The smallest matching bound applies, inclusively, across numeric types
+    (except bool). Floats are converted using Decimal(str(value)).
     ``ignore_fields`` and ``ignore_paths`` must be lists of strings, not a
     single string. ``ignore_fields`` skips exact object-key names at every depth.
     ``ignore_paths`` uses JSON Pointer segments; a whole ``*`` segment matches
     one key or index. Ignoring a container skips its entire subtree.
     ``ignore_added`` omits keys and array elements that exist only in ``obj2``.
-    Removals, edits and type changes are still reported. Inserting an array
-    element in the middle still changes later indexes.
+    Removals, edits and type changes are still reported. Inserting an element
+    in the middle of an index-based array still changes later indexes.
     Non-finite floats and Decimals that would be compared or reported are
     rejected. Each difference contains path, pointer, type, old_value and new_value.
     The optional legacy ``path`` prefixes display paths only, not pointers.
     """
     ignored_fields = set(_require_string_list("ignore_fields", ignore_fields))
-    patterns = _patterns(_require_string_list("ignore_paths", ignore_paths))
+    patterns = [_pattern(p, "Ignore") for p in _require_string_list("ignore_paths", ignore_paths)]
+    keys = []
+    for pointer, key in _rule_items("match_by", match_by):
+        if not isinstance(key, str) or not key:
+            raise ValueError("match_by requires a non-empty string key.")
+        keys.append((_pattern(pointer, "Match-by"), key))
+    bounds = [
+        (_pattern(p, "Tolerance"), parse_tolerance(value))
+        for p, value in _rule_items("tolerances", tolerances)
+    ]
+    old_arrays = _keyed_arrays(obj1, "old", keys)
+    new_arrays = _keyed_arrays(obj2, "new", keys)
+    if keys and (patterns or bounds):
+        # Check both documents before filtering. Sorting puts parents before descendants.
+        array_paths = sorted(old_arrays.keys() | new_arrays.keys())
+        _validate_element_patterns(array_paths, "--ignore-path", patterns)
+        _validate_element_patterns(array_paths, "--tolerance", (p for p, _ in bounds))
     diffs = []
-
-    def ignored(parts):
-        return any(
-            len(parts) == len(pattern)
-            and all(
-                expected == "*" or actual == expected for actual, expected in zip(parts, pattern)
-            )
-            for pattern in patterns
-        )
+    missing = object()
 
     def emit(display, parts, kind, old, new):
         _non_finite(old)
@@ -202,47 +360,57 @@ def compare_json(
             }
         )
 
-    def visit(old, new, display, parts):
-        if ignored(parts):
+    def visit(old, new, display, old_parts, new_parts):
+        # An added object key still has its parent's old indexes. Only a new
+        # array element lacks an old position and needs the full new pointer.
+        parts = new_parts if old_parts is None else old_parts
+        if any(_matches(pattern, parts) for pattern in patterns):
             return
+        if old is missing:
+            if not ignore_added:
+                emit(display, parts, "added", None, new)
+            return
+        if new is missing:
+            emit(display, parts, "removed", old, None)
+            return
+        if bounds and type(old) in (int, float, Decimal) and type(new) in (int, float, Decimal):
+            bound = min((b for p, b in bounds if _matches(p, parts)), default=None)
+            if bound is not None:
+                if not _within_tolerance(old, new, bound):
+                    emit(display, parts, "changed", old, new)
+                return
         # Keep bool distinct from int and preserve the original type-strict API.
         if type(old) is not type(new):
             emit(display, parts, "changed", old, new)
         elif isinstance(old, dict):
             for key in sorted(old.keys() | new.keys()):
-                child_parts = parts + (key,)
-                if key in ignored_fields or ignored(child_parts):
+                if key in ignored_fields:
                     continue
-                child_display = _child_path(display, key)
-                if key not in old:
-                    if ignore_added:
-                        continue
-                    emit(child_display, child_parts, "added", None, new[key])
-                elif key not in new:
-                    emit(child_display, child_parts, "removed", old[key], None)
-                else:
-                    visit(old[key], new[key], child_display, child_parts)
+                visit(
+                    old.get(key, missing),
+                    new.get(key, missing),
+                    _child_path(display, key),
+                    old_parts + (key,),
+                    new_parts + (key,),
+                )
         elif isinstance(old, list):
-            for index in range(max(len(old), len(new))):
-                child_parts = parts + (str(index),)
-                if ignored(child_parts):
-                    continue
-                child_display = "{}[{}]".format(display, index)
-                if index >= len(old):
-                    if ignore_added:
-                        continue
-                    emit(child_display, child_parts, "added", None, new[index])
-                elif index >= len(new):
-                    emit(child_display, child_parts, "removed", old[index], None)
-                else:
-                    visit(old[index], new[index], child_display, child_parts)
+            for i, j, suffix in _array_pairs(
+                old, new, old_parts, new_parts, old_arrays.get(old_parts), new_arrays.get(new_parts)
+            ):
+                visit(
+                    old[i] if i is not None else missing,
+                    new[j] if j is not None else missing,
+                    display + suffix,
+                    old_parts + (str(i),) if i is not None else None,
+                    new_parts + (str(j),) if j is not None else None,
+                )
         else:
             _non_finite(old)
             _non_finite(new)
             if old != new:
                 emit(display, parts, "changed", old, new)
 
-    visit(obj1, obj2, path, ())
+    visit(obj1, obj2, path, (), ())
     return diffs
 
 

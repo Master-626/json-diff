@@ -16,7 +16,10 @@ def _text(value):
     return escape(safe)
 
 
-def render_report(file1, file2, diffs):
+def render_report(file1, file2, diffs, *, show_path=False):
+    headers = ["JSON Pointer", "Type", "Old value", "New value"]
+    if show_path:
+        headers.insert(1, "Path")
     rows = []
     for diff in diffs:
         cells = [
@@ -25,6 +28,8 @@ def render_report(file1, file2, diffs):
             "(missing)" if diff["type"] == "added" else format_value(diff["old_value"], None),
             "(missing)" if diff["type"] == "removed" else format_value(diff["new_value"], None),
         ]
+        if show_path:
+            cells.insert(1, diff["path"])
         rows.append(
             "<tr>"
             + "".join("<td><pre>{}</pre></td>".format(_text(cell)) for cell in cells)
@@ -53,8 +58,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
             "<p><strong>Expected:</strong> {}</p>".format(_text(file1)),
             "<p><strong>Actual:</strong> {}</p>".format(_text(file2)),
             "<p><strong>Total differences:</strong> {}</p>".format(len(diffs)),
-            '<table><thead><tr><th scope="col">JSON Pointer</th><th scope="col">Type</th>'
-            '<th scope="col">Old value</th><th scope="col">New value</th></tr></thead><tbody>',
+            "<table><thead><tr>"
+            + "".join('<th scope="col">{}</th>'.format(header) for header in headers)
+            + "</tr></thead><tbody>",
             "\n".join(rows),
             "</tbody></table>",
             "<p>No differences found.</p>" if not diffs else "",
