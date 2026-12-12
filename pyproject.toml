@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [
-    { name = "Xu Jiaqi", email = "jiaqixu12138@gmail.com" }
+    { name = "Master-626", email = "127664615+Master-626@users.noreply.github.com" }
 ]
 keywords = ["json", "diff", "compare", "cli", "ci-cd"]
 classifiers = [
