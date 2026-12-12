@@ -7,7 +7,7 @@
 - 安装（Python 3.8+；请安装本仓库，不要使用未经验证的同名包）：`python -m pip install .`
 - 比较：`json-diff compare expected.json actual.json --ignore-path /meta/request_id`
 - 退出码：`0` 相同，`1` 有差异，`2` 输入或用法错误。
-- 选项：`--ignore`、`--ignore-path`、`--ignore-added`（不报告只在第二个文件出现的键或数组元素）、`--exact-decimals`、`--json-output`、`--quiet`；`report` 生成离线 HTML。
+- 可用 `--ignore`、`--ignore-path`、`--ignore-added` 过滤差异，`--match-by` 按键匹配数组元素，`--tolerance` 设置指定路径的绝对容差，`--exact-decimals` 精确读取小数。`compare` 支持 `--json-output` 和 `--quiet`，`report` 生成离线 HTML。
 - 测试：`python -m pip install -e '.[dev]'`，然后运行 `python -m pytest` 和 `ruff check .`。
 
 完整中文文档见 [README.zh-CN.md](README.zh-CN.md)。
@@ -15,6 +15,7 @@
 Compare saved API responses and JSON documents in your terminal or CI. Ignore volatile fields, keep a machine-readable diff, and generate an offline HTML report.
 
 [简体中文](README.zh-CN.md) · [Examples](examples) · [Contributing](CONTRIBUTING.md)
+· [Case study comparing json-diff and jd](docs/case-study.md)
 
 ![Actual CLI output: one user role changed, another user added, and exit code 1.](docs/demo.svg)
 
@@ -60,7 +61,7 @@ json-diff compare expected.json actual.json --quiet
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Equal under the selected ignore rules |
+| `0` | Equal under the selected comparison rules |
 | `1` | Differences found |
 | `2` | Invalid JSON, unreadable input, or usage error |
 
@@ -73,6 +74,8 @@ Malformed JSON, duplicate object keys, `NaN` and infinities are rejected rather 
 | `--ignore`, `-i` | `compare`, `report` | Ignore this exact object-key name at every depth. Repeatable. |
 | `--ignore-path` | `compare`, `report` | Ignore one JSON Pointer. A whole `*` segment matches one key or index. Repeatable. |
 | `--ignore-added` | `compare`, `report` | Do not report keys or array elements that exist only in the second file. |
+| `--match-by PATH=KEY` | `compare`, `report` | Pair array objects by a unique key, regardless of order. Repeatable. |
+| `--tolerance PATH=ABS` | `compare`, `report` | Allow an absolute numeric difference at a pointer. Repeatable. |
 | `--exact-decimals` | `compare`, `report` | Compare decimal and exponent tokens with `Decimal` instead of binary floats. |
 | `--json-output` | `compare` | Print a JSON array, including `[]` when the inputs are equal. |
 | `--quiet`, `-q` | `compare` | Print nothing on success or difference. Errors still go to stderr. |
@@ -90,12 +93,61 @@ json-diff report expected.json actual.json --exact-decimals -o report.html --fai
 
 The option decodes numbers containing a decimal point or exponent using Python's `Decimal`, without rounding them to a binary float. It detects `0.10000000000000000` versus `0.10000000000000001` and `1e-400` versus `0.0`; both pairs compare equal in the default mode. Finite values such as `1e400` are accepted in exact mode, within the platform's Decimal exponent range. Unsupported exponents are input errors (exit `2`).
 
-- Integer tokens remain integers: `1` and `1.0` still differ, as do `1` and `1e0`.
+- Integer tokens remain integers. Without a matching tolerance, `1` differs from `1.0` and `1e0`.
 - Decimal values compare numerically: `1.0`, `1.00` and `1e0` are equal; signed decimal zeros are equal. Original spelling and trailing-zero counts are not compared.
 - JSON and HTML reports retain the full numeric value, including nested added/removed containers. JSON uses number tokens, never quoted numbers. A decimal point or exponent is retained so an exact parser can distinguish decimals from integers.
-- The default remains binary floats for compatibility. Existing Python floats cannot recover digits already lost before calling this library. Exact mode is not a tolerance, currency rounding or financial validation feature.
+- The default remains binary floats for compatibility. Existing Python floats cannot recover digits already lost before calling this library. Exact mode alone applies no tolerance or currency rounding.
 
 Consumers of JSON output must also use an exact parser, for example `json.loads(text, parse_float=Decimal)` in Python. Parsing the report into JavaScript `Number` or Python `float` can lose precision again.
+
+### Match array objects by key
+
+`--match-by PATH=KEY` pairs objects by a unique string or integer field and compares each pair recursively. The two channels below swap places. Only the gain changes, so `compare` exits `1`.
+
+```bash
+json-diff compare bench/fixtures/response-A.json - --match-by /channels=id --json-output <<'JSON'
+{"meta":{"id":"run-02"},"channels":[{"id":"CH2","gain":0.2},{"id":"CH1","gain":0.1004}]}
+JSON
+```
+
+```json
+[
+  {
+    "path": "channels[id=\"CH1\"].gain",
+    "pointer": "/channels/0/gain",
+    "type": "changed",
+    "old_value": 0.1,
+    "new_value": 0.1004
+  }
+]
+```
+
+A missing path is allowed. A non-array, a non-object item, or a missing, invalid or duplicate ID gives exit `2`, even for ignored additions. The IDs `1` and `"1"` are distinct. The CLI requires exactly one `=` in `--match-by PATH=KEY`. An `=` inside either `PATH` or `KEY` makes the rule ambiguous and gives exit `2`.
+
+Under `--match-by`, pointers are **report coordinates**. Matched and removed elements keep their old indexes, even for keys added to a matched object. Only a whole new array element uses new indexes from the root. Different items can share a pointer after a reorder. The IDs in `path` tell them apart. `--ignore-added` skips both new keys and new elements.
+
+In `--ignore-path` and `--tolerance`, **use `*` for the element index of every matched array**. It covers all elements. When `--match-by /channels=id` finds an array in either input, `/channels` and `/channels/*/gain` are valid. Both `/channels/0` and `/channels/0/gain` cause exit `2` (`ValueError` in `compare_json`), even for identical inputs.
+
+For nested `--match-by` rules, prefer `*` for the parent index, as in `--match-by '/groups/*/items=id'`. Literal indexes in these rules select positions in each file before matching and can target different parents after a reorder.
+
+### Allow a numeric difference at a path
+
+`--tolerance PATH=ABS` splits at the last `=`, so `--tolerance '/a=b=0.1'` targets the key `a=b`. Use a finite, non-negative decimal written with ASCII digits, such as `0`, `.1`, `0.1` or `1e-1`. A decimal point must be followed by digits. Only the exponent may have a sign. Whitespace and underscores are invalid.
+
+Both options use the same JSON Pointer escapes and single-segment `*` as `--ignore-path`. The smallest matching bound wins. The difference here is exactly `0.0004`, so the inclusive comparison exits `0`.
+
+```bash
+json-diff compare bench/fixtures/response-A.json - --match-by /channels=id \
+  --tolerance '/channels/*/gain=0.0004' --exact-decimals --json-output <<'JSON'
+{"meta":{"id":"run-02"},"channels":[{"id":"CH2","gain":0.2},{"id":"CH1","gain":0.1004}]}
+JSON
+```
+
+```json
+[]
+```
+
+At a matching pointer, integers, floats and decimals compare by `abs(a - b) <= ABS`. Decimal arithmetic uses the bound's text and `Decimal(str(value))` for floats. Use `--exact-decimals` to preserve the original digits on input. Booleans and other non-numeric values keep their usual comparison rules.
 
 ### Ignore exactly what is volatile
 
@@ -119,7 +171,7 @@ json-diff compare expected.json actual.json \
 - An empty pointer (`--ignore-path ''`) ignores the entire document. Use it with care.
 - A literal key named `*` cannot be selected exactly by an ignore-path pattern. `--ignore '*'` ignores that key at every depth.
 - Ignoring a container skips its entire subtree. Children are visited only when both sides are the same container type. A newly added, removed or type-changed container is reported as a whole, so a rule for only its child does not suppress the parent change.
-- `--ignore-added` is for forward-compatible responses: extra keys and extra tail elements in the second file are not failures. Removals, edited values and type changes still are. Arrays stay index-based, so inserting an element in the middle still reports the later indexes. The flag does not reorder arrays or match them by id.
+- `--ignore-added` skips extra keys and array items in the second file. Removals and edits still count. Unless you use `--match-by`, inserting an element in the middle still shifts later indexes.
 
 ```bash
 json-diff compare expected.json actual.json --ignore-added --ignore-path /meta/request_id
@@ -143,7 +195,7 @@ The output is a JSON array. Each difference has `path`, `pointer`, `type`, `old_
 ]
 ```
 
-`pointer` is an RFC 6901 JSON Pointer, including `""` for the root. Use it in programs: display paths are meant for people. `type` is `added`, `removed` or `changed`. The absent side uses JSON `null`; distinguish an absent value from a real `null` using `type`.
+`pointer` is an RFC 6901 JSON Pointer, including `""` for the root. See [matching by key](#match-array-objects-by-key) for which document supplies the indexes. `type` is `added`, `removed` or `changed`. The absent side uses JSON `null`. Use `type` to distinguish an absent value from a real `null`.
 
 This is a comparison report, **not** an RFC 6902 patch. The JSON and HTML formats retain full values; the terminal view truncates long values.
 
@@ -158,7 +210,7 @@ json-diff report examples/expected.json examples/actual.json \
 
 Input names, keys and values are escaped as text. Reports contain no JavaScript or external resources. Output is replaced atomically, and the command refuses to overwrite either input, including symlink or hard-link aliases.
 
-`report` normally exits `0` after saving, even when differences exist. Add `--fail-on-diff` for exit `1` on differences, after the report is saved. Input, output and usage errors exit `2`. It accepts the same ignore options and one stdin input as `compare`.
+`report` normally exits `0` after saving, even when differences exist. Add `--fail-on-diff` for exit `1` on differences, after the report is saved. Input, output and usage errors exit `2`. It accepts the same comparison options and one stdin input as `compare`.
 
 ## Use in GitHub Actions
 
@@ -186,12 +238,14 @@ diffs = compare_json(
     load_json("actual.json"),
     ignore_fields=["generated_at"],
     ignore_paths=["/meta/request_id"],
+    match_by={"/channels": "id"},
+    tolerances={"/channels/*/gain": "0.0004"},
 )
 ```
 
 Pass JSON-compatible values. Comparison does not modify them. `ignore_fields` and `ignore_paths` must be lists of strings; a bare string is rejected so it cannot be read character by character. The optional legacy `path` argument prefixes display paths only; pointers always start at the compared document's root. `ignore_added=True` matches `--ignore-added`.
 
-For exact input, pass `exact_decimals=True` to **both** `load_json` calls (also supported by `load_json_stream`). These loaders return `Decimal` for decimal/exponent tokens and `int` for integer tokens. `compare_json` keeps strict Python types, including distinguishing a caller-supplied `float` from `Decimal`.
+The keyword-only arguments `match_by` and `tolerances` take mappings from pointer patterns to field names and absolute bounds, respectively. For exact input, pass `exact_decimals=True` to **both** `load_json` calls (also supported by `load_json_stream`). These loaders return `Decimal` for decimal/exponent tokens and `int` for integer tokens. Outside tolerance paths, `compare_json` distinguishes a caller-supplied `float` from `Decimal`.
 
 ```python
 from json_diff.serialization import dumps_json
@@ -208,10 +262,10 @@ Use `dumps_json` for Decimal-containing results; the standard `json.dumps` does 
 ## Comparison rules and limits
 
 - Object keys are visited in sorted order for stable output.
-- Arrays are compared **by index**, with each added or removed tail element reported. Reordering, or inserting an element in the middle, can produce multiple differences. There is no ID-based matching or minimum-edit algorithm.
-- Types are strict: `true`, `1` and `1.0` are distinct. Decimal values use binary floating point by default; opt in to `--exact-decimals` to compare their exact numeric values. No financial or business-rule validation is performed.
-- `compare_json` rejects non-finite floats and `Decimal` values it would compare or put in a result (`NaN` is not equal to itself, and infinities are not valid JSON). Fields skipped by an ignore rule are not inspected.
-- Inputs and results are held in memory. Files with more than 200 nested containers are rejected with an input error. There is no streaming mode, schema validation, tolerance option, patch application, or automatic compatibility assessment. A data difference is not necessarily a breaking API change.
+- Arrays default to **index order**, with each added or removed tail element reported. With `--match-by`, results follow the old order, then new elements in new order.
+- By default `true`, `1` and `1.0` are distinct. Decimal values use binary floating point by default. Use `--exact-decimals` to preserve exact numeric values.
+- `compare_json` rejects non-finite floats and `Decimal` values it would compare or put in a result. Explicit array matching validates IDs before applying ignore filters.
+- Inputs and results are held in memory. Files with more than 200 nested containers are rejected with an input error. There is no streaming mode, schema validation, patch application, or automatic compatibility assessment. A data difference is not necessarily a breaking API change.
 
 For minimal array diffs or patch formats, see [jd](https://github.com/josephburnett/jd). For CSV/TSV or flat JSON rows matched by an ID, see [csv-diff](https://github.com/simonw/csv-diff). This project focuses on a small Python CLI for saved JSON regression checks.
 
